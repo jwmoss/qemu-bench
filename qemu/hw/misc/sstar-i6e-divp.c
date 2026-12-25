@@ -15,6 +15,8 @@
  *   reg 0x27 0x37 0x74 input width, height and pitch in pixels
  *   reg 0x58, 0x68     interrupt mask (1 masked): the CPU's, the CMDQ's
  *   reg 0x59, 0x69     clear, likewise
+ *                      infinity6b0 ("intr-base" 0x08, a stock MC-J10's
+ *                      mhal.ko): 0x08, 0x28 and 0x09, 0x29
  *   reg 0x78/0x79      input Y (or packed) address
  *   reg 0x7A/0x7B      input C address
  *   reg 0x7C           bit 15 start; bit 0 swap Y and C, bit 1 R and B,
@@ -67,10 +69,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarI6eDivpState, SSTAR_I6E_DIVP)
 #define R_IN_W          0x27
 #define R_IN_H          0x37
 #define R_IN_PITCH      0x74
-#define R_MASK          0x58
-#define R_CLEAR         0x59
-#define R_MASK_CMDQ     0x68
-#define R_CLEAR_CMDQ    0x69
+/* the CPU's mask, "intr-base"; its clear follows it, and then the CMDQ's */
+#define INTR_BASE_I6E   0x58
+#define INTR_BASE_I6B0  0x08
+#define R_CLEAR(s)      ((s)->intr_base + 1)
+#define R_MASK_CMDQ(s)  ((s)->intr_base == INTR_BASE_I6B0 ? 0x28 : 0x68)
+#define R_CLEAR_CMDQ(s) (R_MASK_CMDQ(s) + 1)
 #define R_IN_Y          0x78
 #define R_IN_C          0x7A
 #define R_START         0x7C
@@ -103,11 +107,12 @@ struct SstarI6eDivpState {
     uint16_t regs[DIVP_REGS];
     bool trace;
     uint32_t jobs;
+    uint8_t intr_base;
 };
 
 static void divp_update_irq(SstarI6eDivpState *s)
 {
-    qemu_set_irq(s->irq, !!(s->regs[R_FLAG] & ~s->regs[R_MASK] & 0xFF));
+    qemu_set_irq(s->irq, !!(s->regs[R_FLAG] & ~s->regs[s->intr_base] & 0xFF));
 }
 
 static uint64_t divp_addr(SstarI6eDivpState *s, int reg)
@@ -385,23 +390,16 @@ static void divp_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         return;
     }
     s->regs[r] = (s->regs[r] & ~mask) | (v & mask);
-    switch (r) {
-    case R_CLEAR:
-    case R_CLEAR_CMDQ:
+    if (r == R_CLEAR(s) || r == R_CLEAR_CMDQ(s)) {
         s->regs[R_FLAG] &= ~(v & mask);
         s->regs[r] = 0;
         divp_update_irq(s);
-        break;
-    case R_MASK:
-    case R_MASK_CMDQ:
+    } else if (r == s->intr_base) {
         divp_update_irq(s);
-        break;
-    case R_START:
-        if ((v & mask & START) && !timer_pending(&s->timer)) {
-            timer_mod(&s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                      DIVP_JOB_NS);
-        }
-        break;
+    } else if (r == R_START && (v & mask & START) &&
+               !timer_pending(&s->timer)) {
+        timer_mod(&s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  DIVP_JOB_NS);
     }
 }
 
@@ -421,8 +419,8 @@ static void divp_reset(DeviceState *dev)
 
     timer_del(&s->timer);
     memset(s->regs, 0, sizeof(s->regs));
-    s->regs[R_MASK] = 0xFF;
-    s->regs[R_MASK_CMDQ] = 0xFF;
+    s->regs[s->intr_base] = 0xFF;
+    s->regs[R_MASK_CMDQ(s)] = 0xFF;
     s->jobs = 0;
     qemu_set_irq(s->irq, 0);
 }
@@ -453,6 +451,8 @@ static const Property divp_props[] = {
     DEFINE_PROP_LINK("riu", SstarI6eDivpState, riu, TYPE_SSTAR_RIU,
                      SstarRiuState *),
     DEFINE_PROP_BOOL("trace", SstarI6eDivpState, trace, false),
+    DEFINE_PROP_UINT8("intr-base", SstarI6eDivpState, intr_base,
+                      INTR_BASE_I6E),
 };
 
 static void divp_class_init(ObjectClass *oc, const void *data)
